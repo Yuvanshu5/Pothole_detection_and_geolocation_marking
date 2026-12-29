@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
+    <script src="{{ url_for('static', filename='marker.js') }}"></script>
+    <title>Pothole Detection System</title>
+    <link href="https://unpkg.com/maplibre-gl@5.6.2/dist/maplibre-gl.css" rel="stylesheet">
+    <script src="https://unpkg.com/maplibre-gl@5.6.2/dist/maplibre-gl.js"></script>
+</head>
+
+<body>
+
+    <header>
+        <div>
+            <svg width="42" height="42" viewBox="0 0 42 42" aria-hidden="true">
+                <rect width="42" height="42" rx="12" fill="#52e1bf"/>
+                <path d="M8 33L16 9H26L34 33Z" fill="#10273c"/>
+                <path d="M21 12V33" stroke="white" stroke-width="2" stroke-dasharray="5 4"/>
+            </svg>
+            <h1>Pothole Detection System</h1>
+        </div>
+    </header>
+    <main>
+    <section class="overview">
+        <div class="map-card">
+            <div class="map-title">
+                <h2>Pothole map</h2>
+                <div class="legend">
+                    <span>Pothole</span><span>Your location</span><span>Video vehicle</span>
+                </div>
+            </div>
+            <div id="map"></div>
+        </div>
+        <aside>
+            <h2>Live webcam</h2>
+            <p id="count">Potholes detected: 0</p>
+            <p id="status">Status: Waiting for detection...</p>
+            <div id="detections"></div>
+            <button onclick="startDetection()">Start Detection</button>
+            <button class="secondary" onclick="stopDetection()">Stop Detection</button>
+            <hr>
+            <h2>GPS location</h2>
+            <p id="location">Location: Not available</p>
+            <button onclick="startLocation()">Get Live Location</button>
+        </aside>
+    </section>
+
+    <section aria-labelledby="video-heading">
+        <h2 id="video-heading">Road video and simulated GPS</h2>
+        <form id="video-form">
+            <p><label>Road video <input name="video" type="file" accept=".mp4,.avi,.mov,.mkv" required></label></p>
+            <p class="fields">
+                <label>Initial latitude <input name="latitude" type="number" step="any" min="-90" max="90" value="15" required></label>
+                <label>Initial longitude <input name="longitude" type="number" step="any" min="-180" max="180" value="77" required></label>
+                <label>Speed (km/h) <input name="speed" type="number" step="any" min="0" max="300" value="30" required></label>
+                <label>Heading (° clockwise from north) <input name="heading" type="number" step="any" min="0" max="360" value="0" required></label>
+            </p>
+            <p class="fields">
+                <label>Maximum range (m) <input name="range" type="number" step="any" min="0.1" max="40" value="10" required></label>
+                <label>Horizontal field of view (°) <input name="fov" type="number" step="any" min="1" max="179" value="70" required></label>
+                <label>Downward camera pitch (°) <input name="pitch" type="number" step="any" min="-45" max="45" value="0" required></label>
+            </p>
+            <details>
+                <summary>Optional GPS trajectory</summary>
+                <p>Enter a JSON array of points with time in video seconds. Start at time 0. The trajectory overrides the initial position, speed, and heading during moving segments.</p>
+                <label>Trajectory JSON<br>
+                    <textarea name="trajectory" rows="4" cols="66" placeholder='[{"time":0,"latitude":15,"longitude":77},{"time":20,"latitude":15.001,"longitude":77}]'></textarea>
+                </label>
+            </details>
+            <p class="actions"><button type="submit">Upload Video</button>
+                <button type="button" data-video-action="start">Start Video</button>
+                <button type="button" data-video-action="stop">Stop Video</button>
+                <button type="button" data-video-action="reset">Reset Video</button></p>
+        </form>
+        <p id="video-error" role="alert"></p>
+        <p id="video-status" role="status">No video uploaded</p>
+        <p id="video-metadata"></p>
+        <label>Video processing progress <progress id="video-progress" max="1" value="0"></progress></label>
+        <p id="vehicle-position"></p>
+        <img id="video-preview" alt="Latest annotated road video frame" style="max-width:100%" hidden>
+        <h3 id="video-detection-heading" hidden>Current frame detections</h3>
+        <ul id="video-detections"></ul>
+        <h3 id="video-sample-heading" hidden></h3>
+        <ul id="video-sample-detections"></ul>
+    </section>
+
+    </main>
+    <script>
+        async function startDetection() {
+            const response = await fetch('/start');
+            const message = await response.text();
+
+            document.getElementById('status').textContent = message;
+        }
+
+        async function stopDetection() {
+            const response = await fetch('/stop');
+            const message = await response.text();
+
+            document.getElementById('status').textContent = message;
+        }
+
+        async function updateDetectionStatus() {
+            try {
+                const response = await fetch('/latest-detection');
+                const data = await response.json();
+
+                document.getElementById('status').textContent =
+                    data.pothole_detected
+                        ? 'Status: Pothole detected!'
+                        : 'Status: No potholes detected';
+
+                document.getElementById('count').textContent =
+                    'Potholes detected: ' + data.count;
+
+                const detectionsElement = document.getElementById('detections');
+
+                if (data.detections && data.detections.length > 0) {
+                    detectionsElement.innerHTML = data.detections.map((detection, index) =>
+                        `<p>Pothole ${index + 1}: Confidence ${(detection.confidence * 100).toFixed(1)}%</p>`
+                    ).join('');
+                } else {
+                    detectionsElement.textContent = '';
+                }
+            } catch (error) {
+                document.getElementById('status').textContent =
+                    'Status: Unable to connect to Flask';
+            }
+        }
+
+        setInterval(updateDetectionStatus, 1000);
+        updateDetectionStatus();
+
+        let locationWatchId = null;
+
+        function startLocation() {
+            const status = document.getElementById('location');
+            if (!window.isSecureContext) {
+                status.textContent = 'Live location requires localhost or HTTPS. On this computer, open http://localhost:5000.';
+                return;
+            }
+            if (!navigator.geolocation) {
+                status.textContent = 'Geolocation is not supported by this browser.';
+                return;
+            }
+
+            const geolocation = navigator.geolocation;
+            if (locationWatchId !== null) {
+                geolocation.clearWatch(locationWatchId);
+            }
+
+            async function updateLocation(position) {
+                const { latitude, longitude, heading, accuracy } = position.coords;
+                const coordinates = `Latitude: ${latitude.toFixed(6)}, Longitude: ${longitude.toFixed(6)} (±${Math.round(accuracy)} m)`;
+                status.textContent = coordinates;
+
+                if (!userMarker) {
+                    userMarker = new maplibregl.Marker({ color: 'blue' })
+                        .setLngLat([longitude, latitude])
+                        .addTo(map);
+                } else {
+                    userMarker.setLngLat([longitude, latitude]);
+                }
+                map.flyTo({ center: [longitude, latitude], zoom: 15 });
+
+                try {
+                    const response = await fetch('/location', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ latitude, longitude, heading })
+                    });
+                    if (!response.ok) {
+                        throw new Error('Location update rejected');
+                    }
+                } catch (error) {
+                    if (status.textContent === coordinates) {
+                        status.textContent = coordinates + ' · Unable to send location to Flask.';
+                    }
+                }
+            }
+
+            function watchLocation(highAccuracy) {
+                locationWatchId = geolocation.watchPosition(updateLocation, (error) => {
+                    if (error.code === error.PERMISSION_DENIED) {
+                        geolocation.clearWatch(locationWatchId);
+                        locationWatchId = null;
+                        status.textContent = 'Location permission denied. Allow Location in your browser’s site settings and try again.';
+                    } else if (highAccuracy) {
+                        geolocation.clearWatch(locationWatchId);
+                        status.textContent = 'Trying standard location accuracy…';
+                        watchLocation(false);
+                    } else {
+                        status.textContent = 'Still waiting for a location fix. Check that device location services and Wi-Fi are on.';
+                    }
+                }, {
+                    enableHighAccuracy: highAccuracy,
+                    maximumAge: 0,
+                    timeout: highAccuracy ? 15000 : 30000
+                });
+            }
+
+            status.textContent = 'Getting your location…';
+            watchLocation(true);
+        }
+
+        const map = new maplibregl.Map
+        ({
+            container: 'map',
+            style: 'https://tiles.openfreemap.org/styles/liberty',
+            center: [77.441064, 16.196486],
+            zoom: 15
+        });
+
+        map.addControl(new maplibregl.NavigationControl());
+
+    let userMarker = null;
+    let displayedPotholes = new Set();
+
+    async function updatePotholeMarkers() {
+            try {
+                const response = await fetch('/pothole-locations?t=' + Date.now());
+                const potholes = await response.json();
+
+                potholes.forEach((pothole, index) => {
+                    if (displayedPotholes.has(index)) {
+                        return;
+                    }
+
+                    createPotholeMarker()
+                        .setLngLat([
+                            pothole.pothole_longitude ?? pothole.longitude,
+                            pothole.pothole_latitude ?? pothole.latitude
+                        ])
+                        .setPopup(
+                            new maplibregl.Popup().setText(
+                                'Pothole detected! Confidence: ' +
+                                (pothole.confidence * 100).toFixed(1) + '%' +
+                                (pothole.distance_m == null ? '' :
+                                    ' · ' + pothole.distance_m.toFixed(1) + ' m')
+                            )
+                        )
+                        .addTo(map);
+
+                    displayedPotholes.add(index);
+                });
+            } catch (error) {
+                console.error('Unable to update pothole markers:', error);
+            }
+        }
+
+        setInterval(updatePotholeMarkers, 1000);
+        updatePotholeMarkers();
+</script>
+<script src="{{ url_for('static', filename='video.js') }}"></script>
+
+</body>
+</html>
